@@ -1,0 +1,76 @@
+name: Pipeline  # Название workflow во вкладке Actions.
+
+on:  # Когда GitHub должен запустить workflow.
+  push:  # Изменения отправили на GitHub.
+    branches: [main]  # Для push следим за обновлениями ветки main.
+  pull_request:  # Открыли PR или обновили его новыми коммитами.
+    branches: [main]  # У PR фильтруем ветку, КУДА хотят влить изменения.
+
+permissions:  # Права встроенного токена по умолчанию.
+  contents: read  # Достаточно, чтобы скачать файлы репозитория.
+
+jobs:  # Задания, из которых состоит workflow.
+  ci:  # Первое задание — проверить сайт.
+    runs-on: ubuntu-latest  # GitHub выдаёт временную машину с Ubuntu.
+    steps:  # Шаги задания выполняются сверху вниз.
+      - name: Checkout  # Название шага в логах.
+        id: checkout  # По этому ID ниже проверяем, удалось ли получить файлы.
+        uses: actions/checkout@v6  # Готовый action скачивает файлы проекта на машину.
+
+      - name: Lint HTML  # Проверка исходного HTML.
+        run: npx --yes htmlhint --rules tag-pair index.html  # Проверяем пары тегов. --yes убирает запрос на установку HTMLHint.
+
+      - name: Build image  # Сборка тестового Docker-образа.
+        id: build  # По этому ID smoke-тест узнает, собралась ли картинка Docker.
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}  # Собираем, если файлы получены и запуск не отменён, даже если линтер упал.
+        run: docker build -t site:test .  # Точка — текущая папка, site:test — имя и тег образа.
+
+      - name: Smoke test container  # Быстрая проверка, что контейнер отдаёт страницу.
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}  # Запускаем, если образ собрался и запуск не отменён.
+        run: |  # Вертикальная черта позволяет записать несколько команд в одном шаге.
+          # Запускаем контейнер в фоне. Порт 8080 доступен на самой машине GitHub.
+          # --rm удалит контейнер после остановки, --name site даёт ему имя.
+          docker run --detach --rm --name site -p 127.0.0.1:8080:80 site:test
+          # При выходе из шага останавливаем контейнер, даже если проверка упала.
+          # >/dev/null скрывает обычный вывод команды docker stop.
+          trap 'docker stop site >/dev/null' EXIT
+          # curl считает HTTP-ошибки сбоем, показывает ошибки без индикатора загрузки.
+          # Если nginx ещё запускается и соединение отклонено, curl повторит запрос.
+          curl --fail --silent --show-error --retry 5 --retry-connrefused \
+            --retry-delay 1 --max-time 5 http://127.0.0.1:8080/ -o served.html
+          # Показываем выполняемые команды в логе, чтобы был виден grep.
+          set -x
+          # Ищем </html> в ответе nginx. -F ищет обычный текст, -q скрывает совпадение.
+          # Если совпадения нет, grep вернёт код 1 и шаг остановится.
+          grep -Fq '</html>' served.html
+          # До этой строки дойдём, если curl и grep прошли.
+          echo OK
+
+  release:  # Второе задание — опубликовать образ в GHCR.
+    needs: ci  # GitHub запустит release только после успешного ci.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'  # Публикуем образ при push в main.
+    runs-on: ubuntu-latest  # У release своя временная машина.
+    permissions:  # Права токена именно для этого задания.
+      contents: read  # Разрешаем получить файлы репозитория.
+      packages: write  # Разрешаем загрузить Docker-образ в GHCR.
+    steps:  # Шаги публикации.
+      - name: Checkout  # Название шага в логах.
+        uses: actions/checkout@v6  # Получаем файлы на машине release.
+
+      - name: Login to GHCR  # Входим в хранилище образов GitHub.
+        env:  # Переменные окружения для этого шага.
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}  # GitHub сам выдаёт токен для запуска.
+        run: |  # Здесь команда входа.
+          # Передаём токен в docker login через стандартный ввод.
+          # GITHUB_ACTOR содержит имя пользователя, от которого запущен workflow.
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+
+      - name: Build and push  # Этот шаг откроем для скрина публикации.
+        run: |  # Команды для сборки и отправки образа.
+          # GITHUB_REPOSITORY содержит владельца и имя репозитория.
+          # Две запятые переводят их в нижний регистр для Docker.
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:latest"
+          # Собираем образ с полным адресом GHCR. Метка связывает образ с репозиторием.
+          docker build --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" -t "$image" .
+          # Отправляем образ в GHCR с тегом latest.
+          docker push "$image"
